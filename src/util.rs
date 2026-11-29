@@ -1,11 +1,57 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use bcachefs_kernel::errcode::BchError;
 use crossterm::{cursor, execute, terminal};
+
+/// A range of bytes, [start, end).
+pub type Ranges = Vec<Range<u64>>;
+
+/// Add the range [offset, offset + size) to @ranges.
+pub fn range_add(ranges: &mut Ranges, offset: u64, size: u64) {
+    ranges.push(offset..offset + size);
+}
+
+/// Sort @ranges and merge the overlapping ones: sorted, and no two overlap.
+pub fn ranges_sort_merge(ranges: &mut Ranges) {
+    ranges.sort_by_key(|r| r.start);
+
+    let mut merged = 0;
+    for i in 1..ranges.len() {
+        if ranges[merged].end >= ranges[i].start {
+            ranges[merged].end = ranges[merged].end.max(ranges[i].end);
+        } else {
+            merged += 1;
+            ranges[merged] = ranges[i].clone();
+        }
+    }
+    ranges.truncate(merged + 1);
+}
+
+/// The gaps in [0, end) not covered by @ranges, in order: @f is called with
+/// each, and its error ends the walk.
+pub fn for_each_hole(
+    ranges: &[Range<u64>],
+    end: u64,
+    mut f: impl FnMut(u64, u64) -> Result<(), BchError>,
+) -> Result<(), BchError> {
+    let mut pos = 0;
+    for r in ranges {
+        if r.start > pos {
+            f(pos, r.start)?;
+        }
+        pos = r.end;
+    }
+    if pos < end {
+        f(pos, end)?;
+    }
+    Ok(())
+}
 
 /// Print error to stderr and exit with failure status.
 /// Matches the C `die()` function behavior.
